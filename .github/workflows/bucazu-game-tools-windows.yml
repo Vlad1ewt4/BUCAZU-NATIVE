@@ -45,7 +45,7 @@ jobs:
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
           add_compile_definitions(REX_PLATFORM_WINDOWS=1 NOMINMAX WIN32_LEAN_AND_MEAN)
-          add_compile_options(-fno-char8_t)
+          add_compile_options(-fno-char8_t /clang:-mssse3)
           get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
           set(SDK "${ROOT}/glue/rexglue-sdk-main")
           set(INSTALL_DIR "${SDK}/gta4-recomp/src/install")
