@@ -36,17 +36,14 @@ jobs:
       - name: Fix Windows executable path lookup
         shell: pwsh
         run: |
-          $path = 'glue/rexglue-sdk-main/src/core/filesystem_win.cpp'
-          $source = (Get-Content -Raw -LiteralPath $path).Replace("`r`n", "`n")
-          $old = @'
-          std::filesystem::path GetExecutablePath() {
-            wchar_t* path;
-            auto error = _get_wpgmptr(&path);
-            return !error ? std::filesystem::path(path) : std::filesystem::path();
-          }
-          '@
-          $new = @'
-          std::filesystem::path GetExecutablePath() {
+          $patch = @'
+          from pathlib import Path
+          import re
+
+          path = Path('glue/rexglue-sdk-main/src/core/filesystem_win.cpp')
+          source = path.read_text(encoding='utf-8-sig')
+          pattern = r'(?m)^[ \t]*std::filesystem::path\s+GetExecutablePath\s*\(\s*\)\s*\{[^{}]*\}'
+          replacement = r'''std::filesystem::path GetExecutablePath() {
             std::wstring buffer(512, L'\0');
             for (;;) {
               const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
@@ -58,17 +55,24 @@ jobs:
               if (buffer.size() >= 32768) return {};
               buffer.resize(buffer.size() * 2);
             }
-          }
-          '@
-          if (-not $source.Contains($old)) { throw 'Expected Windows executable-path function not found' }
-          $source = $source.Replace($old, $new)
-          Set-Content -LiteralPath $path -Value $source -Encoding utf8
-          # Add a runtime probe of the exact path lookup used by the installer.
-          $stage = 'ios/tools/stage_game.cpp'
-          $source = Get-Content -Raw -LiteralPath $stage
-          $entry = 'int main(int argc, char** argv) {'
-          $probe = @'
-          int main(int argc, char** argv) {
+          }'''
+          matches = list(re.finditer(pattern, source))
+          if len(matches) == 1 and '_get_wpgmptr' in matches[0].group():
+              source = source[:matches[0].start()] + replacement + source[matches[0].end():]
+              path.write_text(source, encoding='utf-8', newline='\n')
+              print('Windows executable-path implementation replaced', flush=True)
+          else:
+              start = re.search(r'\bGetExecutablePath\s*\(\s*\)\s*\{', source)
+              excerpt = source[start.start():start.start()+1200] if start else ''
+              if 'GetModuleFileNameW(' in excerpt and '_get_wpgmptr(' not in excerpt:
+                  print('Windows executable-path implementation already updated', flush=True)
+              else:
+                  raise RuntimeError('Unexpected Windows executable-path implementation: ' + repr(excerpt))
+
+          stage = Path('ios/tools/stage_game.cpp')
+          source = stage.read_text(encoding='utf-8-sig')
+          pattern = r'\bint\s+main\s*\(\s*int\s+argc\s*,\s*char\s*\*\s*\*\s*argv\s*\)\s*\{'
+          probe = r'''int main(int argc, char** argv) {
               if (argc == 2 && std::strcmp(argv[1], "--self-test") == 0) {
                   const auto path = rex::filesystem::GetExecutablePath();
                   if (path.empty() || !std::filesystem::is_regular_file(path)) {
@@ -77,11 +81,18 @@ jobs:
                   }
                   std::puts("Executable path self-test passed");
                   return 0;
-              }
+              }'''
+          source, count = re.subn(pattern, lambda _: probe, source)
+          if count != 1:
+              raise RuntimeError(f'Expected one stage entry point, found {count}')
+          source = '#include <cstring>\n#include <rex/filesystem.h>\n' + source
+          stage.write_text(source, encoding='utf-8', newline='\n')
+          print('Stage executable-path probe added', flush=True)
           '@
-          if (-not $source.Contains($entry)) { throw 'Expected stage entry point not found' }
-          $source = '#include <cstring>' + "`n" + '#include <rex/filesystem.h>' + "`n" + $source.Replace($entry, $probe)
-          Set-Content -LiteralPath $stage -Value $source -Encoding utf8
+          $patchPath = Join-Path $env:RUNNER_TEMP 'bucazu_windows_patch.py'
+          Set-Content -LiteralPath $patchPath -Value $patch -Encoding utf8
+          python $patchPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Configure standalone tools
         shell: pwsh
         run: |
