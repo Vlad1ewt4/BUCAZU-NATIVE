@@ -1,0 +1,123 @@
+name: BUCAZU Game Tools - Windows
+
+on:
+  push:
+    branches: [build/windows-game-tools]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Prepare dependencies
+        shell: pwsh
+        run: |
+          python -m pip install 'cmake>=3.29,<4' ninja
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          clang-cl --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/setup_repo.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ninja --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Configure standalone tools
+        shell: pwsh
+        run: |
+          $src = 'out/windows-game-tools-src'
+          New-Item -ItemType Directory -Force $src | Out-Null
+          @'
+          cmake_minimum_required(VERSION 3.29)
+          project(BucazuGameTools LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 23)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+          add_compile_definitions(REX_PLATFORM_WINDOWS=1 NOMINMAX WIN32_LEAN_AND_MEAN)
+          add_compile_options(-fno-char8_t)
+          get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+          set(SDK "${ROOT}/glue/rexglue-sdk-main")
+          set(INSTALL_DIR "${SDK}/gta4-recomp/src/install")
+          set(CRYPTO "${SDK}/thirdparty/crypto")
+          set(REXGLUE_CORE_ONLY ON CACHE BOOL "" FORCE)
+          set(REXGLUE_RUNTIME_ONLY ON CACHE BOOL "" FORCE)
+          set(REXGLUE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+          set(REXGLUE_BUILD_GTA4_RECOMP OFF CACHE BOOL "" FORCE)
+          add_subdirectory("${SDK}" "${CMAKE_BINARY_DIR}/rexglue")
+          # Build zlib directly from its upstream release; no vcpkg/MSYS2 bootstrap.
+          include(FetchContent)
+          set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          FetchContent_Declare(zlib
+            GIT_REPOSITORY https://github.com/madler/zlib.git
+            GIT_TAG v1.3.1
+            GIT_SHALLOW TRUE)
+          FetchContent_MakeAvailable(zlib)
+          add_library(game_source STATIC "${INSTALL_DIR}/gta4_source_inspector.cpp")
+          target_include_directories(game_source PUBLIC "${INSTALL_DIR}" PRIVATE "${CRYPTO}")
+          target_link_libraries(game_source PUBLIC rex::filesystem PRIVATE xxHash::xxhash)
+          add_executable(theft4_inspect "${ROOT}/ios/tools/inspect_game.cpp")
+          target_link_libraries(theft4_inspect PRIVATE game_source ws2_32 dbghelp psapi shell32 ole32 advapi32 user32 winmm)
+          add_library(game_install STATIC
+            "${INSTALL_DIR}/gta4_installer.cpp"
+            "${INSTALL_DIR}/gta4_rpf_extractor.cpp"
+            "${CRYPTO}/rijndael-alg-fst.c")
+          target_include_directories(game_install PRIVATE "${CRYPTO}")
+          target_link_libraries(game_install PUBLIC game_source PRIVATE xxHash::xxhash zlibstatic)
+          target_include_directories(game_install PRIVATE "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
+          # Do not package game data or keys. The existing installer also checks
+          # its executable-relative Resources directory for a user-supplied key.
+          target_compile_definitions(game_install PRIVATE GTA4_RPF_AES_KEY_SOURCE="aes_key.bin")
+          # Windows filesystem paths are wide strings; fix the diagnostic only.
+          file(READ "${ROOT}/ios/tools/stage_game.cpp" STAGE_SOURCE)
+          string(REPLACE "destination.c_str()" "destination.string().c_str()" STAGE_SOURCE "${STAGE_SOURCE}")
+          file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/stage_game.cpp" "${STAGE_SOURCE}")
+          add_executable(theft4_stage "${CMAKE_CURRENT_BINARY_DIR}/stage_game.cpp")
+          target_link_libraries(theft4_stage PRIVATE game_install ws2_32 dbghelp psapi shell32 ole32 advapi32 user32 winmm)
+          set_target_properties(theft4_inspect theft4_stage PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+          '@ | Set-Content -Encoding utf8 "$src/CMakeLists.txt"
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S $src -B out/windows-game-tools -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build utilities only
+        run: cmake --build out/windows-game-tools --target theft4_inspect theft4_stage --parallel 2
+      - name: Smoke test executables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($name in @('theft4_inspect','theft4_stage')) {
+            $exe = "out/windows-game-tools/bin/$name.exe"
+            if (-not (Test-Path $exe)) { throw "Missing $exe" }
+            & $exe
+            if ($LASTEXITCODE -ne 2) { throw "Unexpected usage exit code for $name : $LASTEXITCODE" }
+          }
+          exit 0
+      - name: Upload tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: BUCAZU-Game-Tools-Windows-x64
+          path: |
+            out/windows-game-tools/bin/theft4_inspect.exe
+            out/windows-game-tools/bin/theft4_stage.exe
+          if-no-files-found: error
+      - name: Upload configure diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BUCAZU-Game-Tools-Configure-Logs
+          path: |
+            out/windows-game-tools/CMakeFiles/CMakeConfigureLog.yaml
+            out/windows-game-tools/CMakeCache.txt
+          if-no-files-found: ignore
