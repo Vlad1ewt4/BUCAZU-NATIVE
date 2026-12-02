@@ -33,6 +33,55 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ninja --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fix Windows executable path lookup
+        shell: pwsh
+        run: |
+          $path = 'glue/rexglue-sdk-main/src/core/filesystem_win.cpp'
+          $source = (Get-Content -Raw -LiteralPath $path).Replace("`r`n", "`n")
+          $old = @'
+          std::filesystem::path GetExecutablePath() {
+            wchar_t* path;
+            auto error = _get_wpgmptr(&path);
+            return !error ? std::filesystem::path(path) : std::filesystem::path();
+          }
+          '@
+          $new = @'
+          std::filesystem::path GetExecutablePath() {
+            std::wstring buffer(512, L'\0');
+            for (;;) {
+              const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+              if (length == 0) return {};
+              if (length < buffer.size()) {
+                buffer.resize(length);
+                return std::filesystem::path(buffer);
+              }
+              if (buffer.size() >= 32768) return {};
+              buffer.resize(buffer.size() * 2);
+            }
+          }
+          '@
+          if (-not $source.Contains($old)) { throw 'Expected Windows executable-path function not found' }
+          $source = $source.Replace($old, $new)
+          Set-Content -LiteralPath $path -Value $source -Encoding utf8
+          # Add a runtime probe of the exact path lookup used by the installer.
+          $stage = 'ios/tools/stage_game.cpp'
+          $source = Get-Content -Raw -LiteralPath $stage
+          $entry = 'int main(int argc, char** argv) {'
+          $probe = @'
+          int main(int argc, char** argv) {
+              if (argc == 2 && std::strcmp(argv[1], "--self-test") == 0) {
+                  const auto path = rex::filesystem::GetExecutablePath();
+                  if (path.empty() || !std::filesystem::is_regular_file(path)) {
+                      std::fprintf(stderr, "Executable path self-test failed\n");
+                      return 1;
+                  }
+                  std::puts("Executable path self-test passed");
+                  return 0;
+              }
+          '@
+          if (-not $source.Contains($entry)) { throw 'Expected stage entry point not found' }
+          $source = '#include <cstring>' + "`n" + '#include <rex/filesystem.h>' + "`n" + $source.Replace($entry, $probe)
+          Set-Content -LiteralPath $stage -Value $source -Encoding utf8
       - name: Configure standalone tools
         shell: pwsh
         run: |
@@ -103,6 +152,12 @@ jobs:
             & $exe
             if ($LASTEXITCODE -ne 2) { throw "Unexpected usage exit code for $name : $LASTEXITCODE" }
           }
+          $stage = 'out/windows-game-tools/bin/theft4_stage.exe'
+          & $stage --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Windows executable-path probe failed' }
+          $scratch = Join-Path $env:RUNNER_TEMP ('bucazu-stage-smoke-' + [guid]::NewGuid().ToString('N'))
+          & $stage "$scratch-missing.iso" "$scratch-missing.tu" $scratch
+          if ($LASTEXITCODE -ne 1) { throw "Invalid-input staging should exit 1, got $LASTEXITCODE" }
           exit 0
       - name: Upload tools
         uses: actions/upload-artifact@v4
